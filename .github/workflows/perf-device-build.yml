@@ -84,7 +84,7 @@ jobs:
       # branches read main's copy.
       - uses: gradle/actions/setup-gradle@v6
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: false
 
       # ccache for every CMake/NDK build (expo-modules-core, reanimated,
       # worklets, screens, gesture-handler, skia binding, app). The
@@ -147,20 +147,29 @@ jobs:
           python3 - <<'BENCH'
           from pathlib import Path
           import os
+          import re
           variant = os.environ['VARIANT']
           port = os.environ['BENCH_PORT']
           package = 'dev.hatch.perf.' + variant
           name = 'HatchPerf-' + variant
+          private_path = f'Android/data/{package}/files/{name}'
+          gradle = Path('app/android/app/build.gradle')
+          text, count = re.subn(r"""(applicationId\s*(?:=\s*)?)["']dev\.hatch["']""", rf'\g<1>"{package}"', gradle.read_text())
+          assert count == 1, count
+          gradle.write_text(text)
           changes = {
-              'app/android/app/build.gradle': [('applicationId "dev.hatch"', f'applicationId "{package}"')],
               'app/android/app/src/main/AndroidManifest.xml': [
                   ('dev.hatch.home', package + '.home'),
                   ('dev.hatch.rescue', package + '.rescue'),
                   ('</application>', '<profileable android:shell="true"/></application>'),
               ],
               'app/android/app/src/main/res/values/strings.xml': [('>Hatch<', f'>{name}<')],
-              'modules/hatch-runtime/android/src/main/java/dev/hatch/runtime/HatchPaths.kt': [('"Hatch"', f'"{name}"')],
-              'modules/hatch-launcher/android/src/main/java/dev/hatch/launcher/HatchLauncherModule.kt': [('"Hatch/', f'"{name}/')],
+              'modules/hatch-runtime/android/src/main/java/dev/hatch/runtime/HatchPaths.kt': [('"Hatch"', f'"{private_path}"')],
+              'modules/hatch-runtime/android/src/main/java/dev/hatch/runtime/HatchRuntimePackage.kt': [
+                  ('override fun onCreate(application: Application) {', 'override fun onCreate(application: Application) {\n        application.getExternalFilesDir(null)')],
+              'modules/hatch-runtime/android/src/main/java/dev/hatch/runtime/HatchRuntimeModule.kt': [
+                  ('Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()', 'HatchPaths.root.parentFile?.canWrite() == true')],
+              'modules/hatch-launcher/android/src/main/java/dev/hatch/launcher/HatchLauncherModule.kt': [('"Hatch/', f'"{private_path}/')],
               'app/src/engine/client.ts': [('127.0.0.1:7457', f'127.0.0.1:{port}')],
               'hatchd/src/config.mjs': [('HATCH_PORT || 7457', f'HATCH_PORT || {port}')],
           }
@@ -187,3 +196,7 @@ jobs:
           name: hatch-perf-${{ matrix.variant }}
           path: app/android/app/build/outputs/apk/release/app-release.apk
           retention-days: 7
+      - uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ matrix.variant }}-${{ github.sha }}
