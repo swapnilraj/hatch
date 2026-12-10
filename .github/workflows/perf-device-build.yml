@@ -15,11 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: baseline
-            ref: 84fe7d589d4e1dcef379b15f960478bd98bf27f7
-            port: 17457
           - variant: candidate
-            ref: 78703102de5f727e1d4e043f50976155c6953a14
+            ref: bac96df068ad85316655bc579b9b5b3f9a6c7134
             port: 17458
     name: APK (${{ matrix.variant }})
     env:
