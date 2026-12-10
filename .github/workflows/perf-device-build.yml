@@ -1,0 +1,189 @@
+name: perf device build
+
+on:
+  push:
+    branches: [perf-device-build]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            ref: 84fe7d589d4e1dcef379b15f960478bd98bf27f7
+            port: 17457
+          - variant: candidate
+            ref: 78703102de5f727e1d4e043f50976155c6953a14
+            port: 17458
+    name: APK (${{ matrix.variant }})
+    env:
+      # versionCode = run number + 200 (read by app/app.config.js). The repo was
+      # recreated on 2026-12-06 and its run count restarted at 1, while phones
+      # already had build 111 from the old repo; the offset keeps every new
+      # build above that so Android accepts it as an update.
+      HATCH_VERSION_CODE_OFFSET: 200
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_MAXSIZE: 2G
+      # Gradle downloads the NDK fresh on every run, so its mtime changes and
+      # ccache's default mtime check misses every time. Check the version.
+      CCACHE_COMPILERCHECK: '%compiler% -v'
+      # Do not hash the compile directory (paths are the same every run) and
+      # allow the precompiled headers that reanimated/worklets use.
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - name: Version code
+        run: echo "HATCH_VERSION_CODE=$(( GITHUB_RUN_NUMBER + HATCH_VERSION_CODE_OFFSET ))" >> "$GITHUB_ENV"
+      - name: Free runner disk
+        # The Gradle cache save at the end ran out of disk on 2026-12-06.
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift && df -h /
+      - uses: actions/checkout@v7
+        with:
+          # Full history: the shipped-apps versions list carries every version of
+          # each built-in app's files (app/plugins/shippedVersions.js).
+          fetch-depth: 0
+          ref: ${{ matrix.ref }}
+
+      # Private-repo runners have about 7.7 GB RAM; the native builds need more,
+      # so add swap (the first attempt was OOM-killed with exit 143).
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2
+          df -h / && free -h && nproc
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+
+      - name: Cache node_modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            node_modules
+            ~/.bun/install/cache
+          key: node-modules-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+
+      # Saves ~/.gradle (dependencies and, with --build-cache below, the local
+      # build cache of Kotlin/Java/dex outputs). Only main writes it; other
+      # branches read main's copy.
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      # ccache for every CMake/NDK build (expo-modules-core, reanimated,
+      # worklets, screens, gesture-handler, skia binding, app). The
+      # CMAKE_*_COMPILER_LAUNCHER variables are read by CMake at configure time.
+      - name: Install ccache
+        run: |
+          sudo apt-get install -y --no-install-recommends ccache >/dev/null || \
+            { sudo apt-get update -q && sudo apt-get install -y --no-install-recommends ccache >/dev/null; }
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ github.ref_name }}-
+            ccache-${{ runner.os }}-main-
+
+      # Node 24: packages/bare tests run on Node, and import the examples' .ts logic (type stripping).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check host modules match bundler externals
+        run: bun run check
+
+      - name: Bundle default mini-apps
+        run: bun run bundle:defaults
+
+      - name: Typecheck
+        working-directory: app
+        run: bunx tsc --noEmit
+
+      # v2 engine binaries (bun, esbuild, git, bash, the claude loader): a pinned
+      # release asset of this repo, see scripts/engine/bins.lock.
+      - name: Fetch engine binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: JorikSchellekens/hatch
+        run: bash scripts/engine/fetch-bins.sh
+
+      # Bare runtime, its addons and the groups/worker bundle (packages/bare).
+      - name: Pack Bare for Android
+        run: bash packages/bare/scripts/pack-android.sh
+
+      - name: Expo prebuild
+        working-directory: app
+        run: bunx expo prebuild --platform android --clean --no-install
+
+      # Release key from secrets, written to a temp file outside the checkout.
+      - name: Isolate the benchmark app
+        env:
+          VARIANT: ${{ matrix.variant }}
+          BENCH_PORT: ${{ matrix.port }}
+        run: |
+          python3 - <<'BENCH'
+          from pathlib import Path
+          import os
+          variant = os.environ['VARIANT']
+          port = os.environ['BENCH_PORT']
+          package = 'dev.hatch.perf.' + variant
+          name = 'HatchPerf-' + variant
+          changes = {
+              'app/android/app/build.gradle': [('applicationId "dev.hatch"', f'applicationId "{package}"')],
+              'app/android/app/src/main/AndroidManifest.xml': [
+                  ('dev.hatch.home', package + '.home'),
+                  ('dev.hatch.rescue', package + '.rescue'),
+                  ('</application>', '<profileable android:shell="true"/></application>'),
+              ],
+              'app/android/app/src/main/res/values/strings.xml': [('>Hatch<', f'>{name}<')],
+              'modules/hatch-runtime/android/src/main/java/dev/hatch/runtime/HatchPaths.kt': [('"Hatch"', f'"{name}"')],
+              'modules/hatch-launcher/android/src/main/java/dev/hatch/launcher/HatchLauncherModule.kt': [('"Hatch/', f'"{name}/')],
+              'app/src/engine/client.ts': [('127.0.0.1:7457', f'127.0.0.1:{port}')],
+              'hatchd/src/config.mjs': [('HATCH_PORT || 7457', f'HATCH_PORT || {port}')],
+          }
+          for file in ('EngineV2', 'Nightly', 'RulePhone', 'SelfUpdate'):
+              changes[f'modules/hatch-engine/android/src/main/java/dev/hatch/engine/{file}.kt'] = [('PORT = 7457', f'PORT = {port}')]
+          for file, pairs in changes.items():
+              src = Path(file)
+              text = src.read_text()
+              for old, new in pairs:
+                  assert old in text, (file, old)
+                  text = text.replace(old, new)
+              src.write_text(text)
+          BENCH
+          bun hatchd/build-v2.mjs hatchd/src/index.mjs app/android/app/src/main/assets/engine-v2/hatchd/hatchd.js
+      - name: Gradle assembleRelease
+        working-directory: app/android
+        run: |
+          ./gradlew assembleRelease --console=plain --max-workers=2 \
+            --build-cache --profile \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g" \
+            -Pkotlin.compiler.execution.strategy=in-process
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hatch-perf-${{ matrix.variant }}
+          path: app/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 7
