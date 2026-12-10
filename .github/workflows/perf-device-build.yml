@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - variant: candidate
-            ref: bac96df068ad85316655bc579b9b5b3f9a6c7134
+            ref: f5827cfad5fd108032406eee438cd58c0a984ed2
             port: 17458
     name: APK (${{ matrix.variant }})
     env:
@@ -194,6 +194,7 @@ jobs:
           path: app/android/app/build/outputs/apk/release/app-release.apk
           retention-days: 7
       - uses: actions/cache/save@v4
+        if: always()
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ matrix.variant }}-${{ github.sha }}
