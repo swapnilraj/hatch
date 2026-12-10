@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - variant: candidate
-            ref: f5827cfad5fd108032406eee438cd58c0a984ed2
+            ref: d91ae69488240abcbb1be100caffbaa685f0778b
             port: 17458
     name: APK (${{ matrix.variant }})
     env:
